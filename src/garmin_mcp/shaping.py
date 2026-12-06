@@ -4,139 +4,46 @@ from __future__ import annotations
 
 from typing import Any
 
-# Top-level keys of a single-day daily-summary payload that describe the day
-# as a whole rather than per-day series (kept when merging ranges).
-_SUMMARY_SCALARS = {
-    "calorieInput",
-    "activeTimeInSeconds",
-    "averageBmrRespirationValue",
-    "averageRespirationValue",
-    "averageStressLevel",
-    "bodyBatteryChange",
-    "bodyBatteryMostRecentValue",
-    "calendarDate",
-    "creatorProfileId",
-    "highlyActiveTimeInSeconds",
-    "lowestMetabolicRateForDay",
-    "moderateActivityMinutes",
-    "padding",
-    "restlessTimeInSeconds",
-    "sleepAfternoon",
-    "sleepBeforeBedTime",
-    "sleepEarlyRise",
-    "sleepLateSleep",
-    "sleepNeed",
-    "sleepRestless",
-    "sleepTimeInBed",
-    "sleepUnrested",
-    "stepsGoal",
-    "subjectiveFeelingIntValue",
-    "subjectiveIntensityIntValue",
-    "totalActivities",
-    "totalAverageStressLevel",
-    "totalBmrBurn",
-    "totalBodyBatteryChargeFrom",
-    "totalBodyBatteryDrain",
-    "totalCalorieBurn",
-    "totalHighlyActiveSeconds",
-    "totalIntensityMinutes",
-    "totalLowActiveSeconds",
-    "totalModerateSeconds",
-    "totalMovingTimeInSeconds",
-    "totalRestlessHours",
-    "totalSleep",
-    "totalStepsGoalAboveZero",
-    "totalStepDuration",
-    "totalVeryActiveSeconds",
-    "userStepGoalLengthInKm",
-}
+# Top-level keys of the ActivitySummaryDTO returned by
+# /activity-service/activity/{id} that identify the activity itself. The
+# measurements live in the nested summaryDTO (passed through in full).
+_ACTIVITY_IDENTITY_KEYS = [
+    "activityId",
+    "activityName",
+    "activityUUID",
+    "description",
+    "activityTypeDTO",
+    "eventTypeDTO",
+    "parentId",
+    "parentName",
+    "isMultiSportParent",
+    "locationName",
+    "userProfileId",
+]
 
 _ACTIVITY_DETAIL_SECTIONS: dict[str, list[str]] = {
-    "summary": [
-        "activityId",
-        "activityUUID",
-        "activityName",
-        "description",
-        "startTimeLocal",
-        "startTimeGmt",
-        "startTimeOffsetIso",
-        "type",
-        "eventType",
-        "parentActivityId",
-        "parentId",
-        "duration",
-        "elapsedDuration",
-        "movingDuration",
-        "distance",
-        "elevationGain",
-        "elevationLoss",
-        "minElevation",
-        "maxElevation",
-        "calories",
-        "bmrCalories",
-        "averageHR",
-        "maxHR",
-        "averageRunningLactateThreshold",
-        "averageBikingLactateThreshold",
-        "averageBikingCadenceInRpm",
-        "averageRunCadence",
-        "maxRunCadence",
-        "averageSwimSpeed",
-        "averageSwolf",
-        "lengths",
-        "laps",
-        "weatherConditionKey",
-        "weatherTemperature",
-        "minTemperature",
-        "maxTemperature",
-        "originalTimestampGMT",
-        "owner",
-        "ownerDisplayName",
-        "activityLikeCount",
-        "activityCommentCount",
-        "activityPhotoCount",
-        "userRoleInActivity",
-        "privacy",
-        "favorite",
-        "calendarDate",
-        "beginTimestamp",
-        "endTimestamp",
-        "hasPolyline",
-        "hasMaps",
-        "metadataAvailable",
-        "totalCalcium",
-        "totalCarbohydrate",
-        "totalFat",
-        "totalProtein",
-        "averageBikingSpeed",
-        "averageSwimCadence",
-        "averageSwimmingSpeed",
-        "maxSwimSpeed",
-        "normalizingExerciseEquipment",
-        "equipmentType",
-        "product",
-        "sportType",
-        "activityTypeDTO",
-        "sourceType",
-        "timeZoneUnit",
-        "locale",
-        "logDateTime",
-        "aerobicTrainingEffectMessage",
-        "anaerobicTrainingEffectMessage",
-        "anaerobicTrainingEffectFeedback",
-        "endLapIndex",
-        "hasDiveGas",
-        "manualActivity",
-        "requestedMap",
-        "waterSurface",
-    ],
-    "splits": ["splits", "lapDTOs"],
-    "metadata": ["metadataDTO", "activityImageDTOs", "runtimeActivityImageDTOs"],
+    "summary": _ACTIVITY_IDENTITY_KEYS + ["summaryDTO"],
+    "splits": ["splitSummaries"],
+    "metadata": ["metadataDTO", "diveInfo"],
 }
 
 
 class ApiError(Exception):
     """A readable, model-facing API/tool error."""
+
+
+def strip_none(obj: Any) -> Any:
+    """Recursively drop dict keys whose value is None.
+
+    Garmin payloads are full of null fields that carry no information for the
+    consuming model. Lists are traversed element-wise; everything else (including
+    falsy non-None values like 0, False, "" and []) passes through unchanged.
+    """
+    if isinstance(obj, dict):
+        return {k: strip_none(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [strip_none(v) for v in obj]
+    return obj
 
 
 def normalize_response(data: Any, *, label: str = "response") -> Any:
@@ -148,82 +55,66 @@ def normalize_response(data: Any, *, label: str = "response") -> Any:
     return data
 
 
-def merge_dto_lists(chunks: list[Any], date_key: str = "calendarDate") -> dict[str, Any]:
-    """Merge a list of daily-DTO chunk responses into one combined payload.
-
-    Returns ``{"dataItems": [...], "range": {"startDate": ..., "endDate": ...}, "chunks": n}``
-    with date-keyed list entries merged across chunks by ``date_key``.
-    """
-    merged: dict[str, Any] = {}
-    ordered_dates: list[Any] = []
-    for chunk in chunks:
-        if not isinstance(chunk, dict):
-            continue
-        for item in chunk.get("dtoList") or []:
-            key = item.get(date_key)
-            if key is None:
-                key = f"__no_date_{len(ordered_dates)}"
-            if key not in merged:
-                merged[key] = dict(item)
-                ordered_dates.append(key)
-            else:
-                merged[key].update(item)
-    items = [merged[k] for k in ordered_dates]
-    return {"dataItems": items, "items": len(items)}
-
-
 def merge_weight_ranges(chunks: list[Any]) -> dict[str, Any]:
-    """Merge WeightRangeDTO chunks: union of dateWeightMap plus latest weight/date."""
-    weight_map: dict[str, dict[str, Any]] = {}
-    latest: dict[str, Any] = {}
+    """Merge WeightRangeDTO chunks across a date range.
+
+    Each chunk carries ``dailyWeightSummaries`` (one DailyWeightSummary per
+    day with summaryDate, min/max/latestWeight and allWeightMetrics) plus
+    optional ``totalAverage``/``previousDateWeight``/``nextDateWeight``.
+    Later chunks win for the same summaryDate.
+    """
+    by_date: dict[str, dict[str, Any]] = {}
+    total_average: Any = None
+    previous: Any = None
+    next_: Any = None
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
-        dvm = chunk.get("dateWeightMap") or {}
-        for day, entry in dvm.items():
-            weight_map[day] = entry  # later chunks win
-        if chunk.get("latestWeight") is not None:
-            if not latest or str(chunk.get("latestDate", "")) >= str(latest.get("latestDate", "")):
-                latest = {
-                    "latestWeight": chunk.get("latestWeight"),
-                    "latestWeightDateTime": chunk.get("latestWeightDateTime"),
-                    "latestDate": chunk.get("latestDate"),
-                    "unit": chunk.get("unit"),
-                    "bmr": chunk.get("bmr"),
-                    "hydration": chunk.get("hydration"),
-                    "muscleMass": chunk.get("muscleMass"),
-                    "bodyFat": chunk.get("bodyFat"),
-                    "bodyWater": chunk.get("bodyWater"),
-                    "boneMass": chunk.get("boneMass"),
-                    "visceralFat": chunk.get("visceralFat"),
-                    "metabolicAge": chunk.get("metabolicAge"),
-                    "physicalAge": chunk.get("physicalAge"),
-                    "profileId": chunk.get("profileId"),
-                    "profilePartialUpdate": chunk.get("profilePartialUpdate"),
-                }
-    dates = sorted(weight_map)
-    return {
-        "dateWeightMap": {d: weight_map[d] for d in dates},
-        "measurements": len(dates),
-        **({k: v for k, v in latest.items() if v is not None} if latest else {}),
+        for entry in chunk.get("dailyWeightSummaries") or []:
+            if not isinstance(entry, dict):
+                continue
+            day = entry.get("summaryDate")
+            if day is None:
+                continue
+            by_date[str(day)] = entry  # later chunks win
+        if chunk.get("totalAverage") is not None:
+            total_average = chunk["totalAverage"]
+        if chunk.get("previousDateWeight") is not None:
+            previous = chunk["previousDateWeight"]
+        if chunk.get("nextDateWeight") is not None:
+            next_ = chunk["nextDateWeight"]
+    dates = sorted(by_date)
+    latest = by_date[dates[-1]] if dates else None
+    result: dict[str, Any] = {
+        "dailyWeightSummaries": [by_date[d] for d in dates],
+        "measurements": sum(
+            int(e.get("numOfWeightEntries") or 0) for e in by_date.values()
+        ),
     }
+    if latest is not None:
+        result["latestSummaryDate"] = latest.get("summaryDate")
+        result["latestWeight"] = latest.get("latestWeight")
+    if total_average is not None:
+        result["totalAverage"] = total_average
+    if previous is not None:
+        result["previousDateWeight"] = previous
+    if next_ is not None:
+        result["nextDateWeight"] = next_
+    return result
 
 
 def merge_daily_summaries(chunks: list[Any], start, end) -> dict[str, Any]:
-    """Merge ApiDocumentListUserDailySummaryV2DTO chunks (dtoList + scalars)."""
-    base: dict[str, Any] = {}
+    """Merge ApiDocumentListUserDailySummaryV2DTO chunks (``data`` lists)."""
     items: list[Any] = []
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
-        if not base:
-            base = {k: v for k, v in chunk.items() if k != "dtoList"}
-        items.extend(chunk.get("dtoList") or [])
-    result = dict(base)
-    result["dtoList"] = items
-    result["range"] = {"startDate": start.isoformat(), "endDate": end.isoformat()}
-    result["items"] = len(items)
-    return result
+        items.extend(chunk.get("data") or [])
+    return {
+        "data": items,
+        "range": {"startDate": start.isoformat(), "endDate": end.isoformat()},
+        "items": len(items),
+    }
 
 
 def trim_activity_detail(

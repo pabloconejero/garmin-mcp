@@ -102,8 +102,9 @@ Replace `/absolute/path/to/garmin_mcp` with this project's full path.
 ## 5. Tools
 
 All tools return a JSON object. On failure they return `{"error": ...}`; when
-Garmin has no data for a request they return `{"data": null, "note": ...}`.
-Both are normal results, not crashes.
+Garmin has no data for a request they return `{"note": ...}`. Responses are
+compacted: keys with `null` values are stripped, so an absent key means "no
+data". Both error and no-data results are normal outcomes, not crashes.
 
 ### Activities
 
@@ -120,7 +121,7 @@ Both are normal results, not crashes.
 | Tool | Description |
 | --- | --- |
 | `get_sleep` | Sleep for a single day or a range (auto-chunked at 31 days). |
-| `get_daily_snapshot` | **Start here.** All daily metrics for one date in one payload (summary, sleep, steps, stress, Body Battery, HR, HRV, SpO2, hydration). |
+| `get_daily_snapshot` | **Start here.** All daily metrics for one date in one payload (summary, sleep, steps, stress, Body Battery, HR, HRV, SpO2, hydration). Intraday series (HR samples, SpO2 raw readings, Body Battery array) are excluded by default to keep the payload small; `include_series=true` adds them. Summary values are always kept. |
 | `get_wellness_range` | Daily metrics over a range: `steps`, `stress`, `hydration`, `bodyBattery`, `dailySummary`. Auto-chunked per endpoint cap. |
 | `get_heart_rate` | Intraday heart-rate samples + summary for one day. |
 | `get_hrv` | HRV for a single day (chart DTO) or daily summaries over a range (chunked at 90 days). |
@@ -129,7 +130,7 @@ Both are normal results, not crashes.
 
 | Tool | Description |
 | --- | --- |
-| `get_weight` | Weight/body-composition over a range (chunked at 364 days). `include_all=true` for the flat measurements endpoint. |
+| `get_weight` | Weight over a range (chunked at 364 days), in grams. `include_all=true` keeps `allWeightMetrics` (BMI, body fat, muscle mass, ...) in each daily entry. |
 | `get_weight_goals` | Effective weight goals for a range. |
 | `get_fitness_metrics` | VO2max (daily, optional `sport` filter) + fitness age. |
 
@@ -137,7 +138,7 @@ Both are normal results, not crashes.
 
 | Tool | Description |
 | --- | --- |
-| `get_nutrition` | Food logs for a day; `include_goals` / `include_media` add detail. |
+| `get_nutrition` | Food logs for a day; Garmin includes goals/media by default — `include_goals` / `include_media` set to `false` strips them. |
 | `get_profile` | Profile settings + configured heart-rate zones. |
 | `get_menstrual_cycle` | Menstrual cycle summary/day view. **Opt-in** — see below. |
 
@@ -171,8 +172,9 @@ The tool only appears in `list_tools` when this is set.
   `last_7d`, `last_30d`, `last_Nd`, `last_Nw`, `last_<weekday>`. Future dates
   clamp to today.
 - **Timestamps** from Garmin are user-local time **without** offset info.
-- **Units**: distances in meters, durations in seconds, weights in the unit set
-  in your Garmin profile.
+- **Units**: distances in meters, durations in seconds, weights in **grams** as
+  returned by the API (86000 = 86 kg), regardless of the unit configured in
+  your Garmin profile.
 - **Range caps** (28/31/364/366 days depending on endpoint) are enforced by
   transparent auto-chunking and merging — you can ask for a year of steps.
 - **Rate limiting**: requests are throttled and retried politely to respect

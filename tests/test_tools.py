@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import zipfile
 from datetime import date, timedelta
 
 import pytest
+from garmin_personal_api import HttpError
 
 from conftest import Queue
 
+from garmin_mcp import deps
 from garmin_mcp.tools import activities, body, nutrition, profile, sleep, wellness
 
 TODAY = date.today()
@@ -60,23 +63,34 @@ def test_get_activity_trims_by_default(fake_client):
             "get_activity": {
                 "activityId": 42,
                 "activityName": "Morning Run",
-                "distance": 5000,
-                "splits": [{"lap": 1}],
+                "summaryDTO": {"distance": 5000, "duration": 1800.0},
+                "splitSummaries": [{"lap": 1}],
                 "metadataDTO": {"foo": "bar"},
             }
         }
     )
     result = activities.get_activity(42)
     assert result["activityName"] == "Morning Run"
-    assert "splits" not in result
+    assert result["summaryDTO"]["distance"] == 5000
+    assert "splitSummaries" not in result
     assert "metadataDTO" not in result
 
 
 def test_get_activity_full_sections(fake_client):
-    fake_client({"get_activity": {"activityId": 7, "splits": [1], "metadataDTO": {"m": 1}}})
+    fake_client(
+        {
+            "get_activity": {
+                "activityId": 7,
+                "splitSummaries": [1],
+                "metadataDTO": {"m": 1},
+                "diveInfo": {},
+            }
+        }
+    )
     result = activities.get_activity(7, sections="full")
-    assert result["splits"] == [1]
+    assert result["splitSummaries"] == [1]
     assert result["metadataDTO"] == {"m": 1}
+    assert "diveInfo" in result
 
 
 def test_download_activity_file_writes_zip(fake_client, tmp_path):
@@ -142,6 +156,9 @@ def test_daily_snapshot_merges_metrics_and_isolates_errors(fake_client):
         {
             "get_daily_sleep": {"sleepTimeSeconds": 25200},
             "get_daily_steps": [{"totalSteps": 8000}],
+            "get_daily_summaries": {
+                "data": [{"calendarDate": _iso_days_ago(2), "movement": {"steps": 8123}}]
+            },
             "get_daily_hrv": boom,
         }
     )
@@ -149,8 +166,77 @@ def test_daily_snapshot_merges_metrics_and_isolates_errors(fake_client):
     assert result["date"] == _iso_days_ago(2)
     assert result["metrics"]["sleep"]["sleepTimeSeconds"] == 25200
     assert result["metrics"]["steps"]["totalSteps"] == 8000
+    assert result["metrics"]["dailySummary"]["movement"]["steps"] == 8123
     assert result["metrics"]["heartRate"] is None
     assert "hrv" in result["errors"]
+
+
+def test_daily_snapshot_excludes_intraday_series_by_default(fake_client):
+    day = _iso_days_ago(2)
+    fake_client(
+        {
+            "get_daily_heart_rate": {
+                "calendarDate": day,
+                "maxHeartRate": 180,
+                "minHeartRate": 42,
+                "restingHeartRate": 55,
+                "heartRateValues": [[1, 60]] * 400,
+                "heartRateValueDescriptors": [{"key": "hr"}],
+            },
+            "get_daily_spo2": {
+                "calendarDate": day,
+                "averageSpO2": 96,
+                "latestSpO2": 97,
+                "monitoringEnvironmentValues": [[1, 1]] * 240,
+                "monitoringEnvironmentValuesDescriptorList": [{"key": "env"}],
+                "spO2HourlyAverages": [[2, 96]] * 24,
+                "spO2HourlyAveragesDescriptorList": [{"key": "avg"}],
+            },
+            "get_daily_body_battery": {
+                "date": day,
+                "bodyBatteryValuesArray": [[3, 50]] * 100,
+                "bodyBatteryValueDescriptorDTOList": [{"key": "bb"}],
+                "endOfDayValue": 70,
+                "charged": 20,
+                "drained": 30,
+            },
+        }
+    )
+    result = wellness.get_daily_snapshot(date=day)
+    metrics = result["metrics"]
+    # Series dropped...
+    assert "heartRateValues" not in metrics["heartRate"]
+    assert "heartRateValueDescriptors" not in metrics["heartRate"]
+    assert "monitoringEnvironmentValues" not in metrics["spo2"]
+    assert "spO2HourlyAverages" not in metrics["spo2"]
+    assert "bodyBatteryValuesArray" not in metrics["bodyBattery"]
+    assert "bodyBatteryValueDescriptorDTOList" not in metrics["bodyBattery"]
+    # ...but summary values kept.
+    assert metrics["heartRate"]["maxHeartRate"] == 180
+    assert metrics["heartRate"]["restingHeartRate"] == 55
+    assert metrics["spo2"]["averageSpO2"] == 96
+    assert metrics["bodyBattery"]["endOfDayValue"] == 70
+
+
+def test_daily_snapshot_include_series_keeps_intraday_data(fake_client):
+    day = _iso_days_ago(2)
+    fake_client(
+        {
+            "get_daily_heart_rate": {"calendarDate": day, "heartRateValues": [[1, 60]]},
+            "get_daily_spo2": {
+                "calendarDate": day,
+                "spO2HourlyAverages": [[2, 96]],
+                "monitoringEnvironmentValues": [[1, 1]],
+            },
+            "get_daily_body_battery": {"date": day, "bodyBatteryValuesArray": [[3, 50]]},
+        }
+    )
+    result = wellness.get_daily_snapshot(date=day, include_series=True)
+    metrics = result["metrics"]
+    assert metrics["heartRate"]["heartRateValues"] == [[1, 60]]
+    assert metrics["spo2"]["spO2HourlyAverages"] == [[2, 96]]
+    assert metrics["spo2"]["monitoringEnvironmentValues"] == [[1, 1]]
+    assert metrics["bodyBattery"]["bodyBatteryValuesArray"] == [[3, 50]]
 
 
 def test_wellness_range_chunks_steps(fake_client):
@@ -182,6 +268,52 @@ def test_wellness_range_unknown_metric(fake_client):
     assert "moonPhase" in result["error"]
 
 
+def _always_http_error(status: int):
+    def raise_http(*args, **kwargs):
+        raise HttpError(status_code=status, method="GET", url="/x", response_text="")
+
+    return raise_http
+
+
+def test_wellness_range_503_retries_exactly_three_times(fake_client, monkeypatch):
+    """With MAX_RETRIES=2 a permanently failing endpoint receives exactly 3
+    requests (1 attempt + 2 retries): deps.call must not nest."""
+    client = fake_client({"get_daily_steps": _always_http_error(503)})
+    monkeypatch.setattr(deps, "MAX_RETRIES", 2)
+    monkeypatch.setattr(deps, "RETRY_BACKOFF_SECONDS", 0.0)
+    result = wellness.get_wellness_range(
+        start_date=_iso_days_ago(3), end_date=_iso_days_ago(1), metrics=["steps"]
+    )
+    assert len(client.calls) == 3
+    assert "steps" in result["errors"]
+
+
+def test_daily_snapshot_503_retries_exactly_three_times(fake_client, monkeypatch):
+    """Same as above through get_daily_snapshot: no nested deps.call."""
+    client = fake_client({"get_daily_steps": _always_http_error(503)})
+    monkeypatch.setattr(deps, "MAX_RETRIES", 2)
+    monkeypatch.setattr(deps, "RETRY_BACKOFF_SECONDS", 0.0)
+    result = wellness.get_daily_snapshot(date=_iso_days_ago(2))
+    steps_calls = [c for c in client.calls if c[0] == "get_daily_steps"]
+    assert len(steps_calls) == 3
+    assert "steps" in result["errors"]
+
+
+def test_daily_snapshot_value_error_not_retried(fake_client, monkeypatch):
+    """Non-transient errors are not retried, even with retry budget left."""
+
+    def bad_value(*args, **kwargs):
+        raise ValueError("bad value")
+
+    client = fake_client({"get_daily_steps": bad_value})
+    monkeypatch.setattr(deps, "MAX_RETRIES", 2)
+    monkeypatch.setattr(deps, "RETRY_BACKOFF_SECONDS", 0.0)
+    result = wellness.get_daily_snapshot(date=_iso_days_ago(2))
+    steps_calls = [c for c in client.calls if c[0] == "get_daily_steps"]
+    assert len(steps_calls) == 1
+    assert "steps" in result["errors"]
+
+
 def test_hrv_single_day_no_data(fake_client):
     fake_client({"get_daily_hrv": None})
     result = wellness.get_hrv(date=_iso_days_ago(3))
@@ -210,31 +342,92 @@ def test_hrv_range_merges_summaries(fake_client):
 # ---------------------------------------------------------------------- body
 
 
-def test_weight_range_merges_map(fake_client):
+def test_weight_range_merges_daily_summaries(fake_client):
     # 400-day range exceeds the 364-day weight cap -> two calls, merged.
     client = fake_client(
         {
             "get_weight_measurements": Queue(
                 [
-                    {"dateWeightMap": {_iso_days_ago(400): {"weight": 80.0}}, "latestWeight": 80.0, "latestDate": _iso_days_ago(400)},
-                    {"dateWeightMap": {_iso_days_ago(1): {"weight": 78.5}}, "latestWeight": 78.5, "latestDate": _iso_days_ago(1)},
+                    {
+                        "dailyWeightSummaries": [
+                            {"summaryDate": _iso_days_ago(400), "numOfWeightEntries": 1, "latestWeight": 80.0},
+                        ],
+                    },
+                    {
+                        "dailyWeightSummaries": [
+                            {"summaryDate": _iso_days_ago(1), "numOfWeightEntries": 2, "latestWeight": 78.5},
+                        ],
+                        "totalAverage": {"weight": 79.2},
+                    },
                 ]
             )
         }
     )
     result = body.get_weight(start_date=_iso_days_ago(400), end_date=_iso_days_ago(1))
     assert len(client.calls) == 2
-    assert result["measurements"] == 2
+    assert result["measurements"] == 3
     assert result["latestWeight"] == 78.5
+    assert result["latestSummaryDate"] == _iso_days_ago(1)
+    assert result["totalAverage"] == {"weight": 79.2}
 
 
-def test_weight_include_all_uses_flat_endpoint(fake_client):
-    client = fake_client({"get": [{"calendarDate": _iso_days_ago(1), "weight": 77.0}]})
-    result = body.get_weight(start_date=_iso_days_ago(1), end_date=_iso_days_ago(1), include_all=True)
-    assert result["measurements"][0]["weight"] == 77.0
-    method_name, args, _ = client.calls[0]
-    assert method_name == "get"
-    assert args[0].startswith("/weight-service/weight/all/")
+def test_weight_trims_daily_summaries_by_default(fake_client):
+    day = _iso_days_ago(1)
+    fake_client(
+        {
+            "get_weight_measurements": {
+                "dailyWeightSummaries": [
+                    {
+                        "summaryDate": day,
+                        "numOfWeightEntries": 2,
+                        "minWeight": 78000,
+                        "maxWeight": 79000,
+                        "latestWeight": 78500,
+                        "allWeightMetrics": [
+                            {"dateWeightDTO": {"weight": 78500, "bmi": None}, "muscleMass": None}
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    result = body.get_weight(start_date=day, end_date=day)
+    entry = result["dailyWeightSummaries"][0]
+    assert set(entry) == {
+        "summaryDate",
+        "numOfWeightEntries",
+        "minWeight",
+        "maxWeight",
+        "latestWeight",
+    }
+    # The overall latest measurement is still exposed.
+    assert result["latestWeight"] == 78500
+    assert result["latestSummaryDate"] == day
+
+
+def test_weight_include_all_keeps_all_weight_metrics(fake_client):
+    day = _iso_days_ago(1)
+    client = fake_client(
+        {
+            "get_weight_measurements": {
+                "dailyWeightSummaries": [
+                    {
+                        "summaryDate": day,
+                        "numOfWeightEntries": 1,
+                        "minWeight": 78000,
+                        "maxWeight": 79000,
+                        "latestWeight": 78500,
+                        "allWeightMetrics": [{"dateWeightDTO": {"weight": 78500}}],
+                    }
+                ]
+            }
+        }
+    )
+    result = body.get_weight(start_date=day, end_date=day, include_all=True)
+    entry = result["dailyWeightSummaries"][0]
+    assert entry["allWeightMetrics"] == [{"dateWeightDTO": {"weight": 78500}}]
+    # The flat /weight-service/weight/all endpoint is no longer used.
+    assert [name for name, _, _ in client.calls] == ["get_weight_measurements"]
 
 
 def test_fitness_metrics_combines_vo2max_and_age(fake_client):
@@ -254,11 +447,15 @@ def test_fitness_metrics_combines_vo2max_and_age(fake_client):
 # ----------------------------------------------------------------- nutrition
 
 
-def test_nutrition_default_uses_wrapper(fake_client):
-    client = fake_client({"get_daily_food_logs": {"totalConsumption": [1]}})
+def test_nutrition_sends_explicit_flags_by_default(fake_client):
+    client = fake_client({"get": {"totalConsumption": [1]}})
     result = nutrition.get_nutrition(date=_iso_days_ago(1))
     assert result["totalConsumption"] == [1]
-    assert client.calls[0][0] == "get_daily_food_logs"
+    method_name, args, kwargs = client.calls[0]
+    assert method_name == "get"
+    assert args[0] == f"/nutrition-service/food/logs/{_iso_days_ago(1)}"
+    # API defaults are true; the tool must send false explicitly to opt out.
+    assert kwargs["params"] == {"includeGoals": "false", "includeMedia": "false"}
 
 
 def test_nutrition_with_flags_uses_query_params(fake_client):
@@ -287,6 +484,39 @@ def test_profile_merges_settings_and_zones(fake_client):
 
 
 # -------------------------------------------------------------------- server
+
+
+def test_server_strips_nulls_from_tool_responses(fake_client):
+    import garmin_mcp.server as server_mod
+
+    fake_client(
+        {
+            "get_daily_sleep": {
+                "calendarDate": _iso_days_ago(1),
+                "sleepTimeSeconds": 27000,
+                "notes": None,
+                "nested": {"value": 1, "unused": None},
+            }
+        }
+    )
+    srv = server_mod.create_server()
+    result = asyncio.run(srv.call_tool("get_sleep", {"date": _iso_days_ago(1)}))
+    payload = json.loads(result.content[0].text)
+    assert payload["sleepTimeSeconds"] == 27000
+    assert "notes" not in payload
+    assert "unused" not in payload["nested"]
+
+
+def test_server_no_data_marker_drops_null_key(fake_client):
+    """The {"data": null, "note": ...} marker is compacted to {"note": ...}."""
+    import garmin_mcp.server as server_mod
+
+    fake_client({"get_daily_sleep": None})
+    srv = server_mod.create_server()
+    result = asyncio.run(srv.call_tool("get_sleep", {"date": _iso_days_ago(1)}))
+    payload = json.loads(result.content[0].text)
+    assert "data" not in payload
+    assert "note" in payload
 
 
 def test_server_registers_expected_tools(monkeypatch):

@@ -5,8 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from garmin_personal_api import GarminPersonalApiClient
 
 from garmin_mcp import deps
+
+# Only methods that actually exist on the real client may be faked, so a
+# typo'd or renamed client method fails loudly instead of silently passing.
+_REAL_CLIENT_METHODS = {n for n in dir(GarminPersonalApiClient) if not n.startswith("_")}
 
 
 class Queue:
@@ -38,7 +43,7 @@ class FakeClient:
             "download_activity": b"",
             "get_daily_sleep": None,
             "get_daily_sleep_summaries": [],
-            "get_daily_summaries": {"dtoList": []},
+            "get_daily_summaries": {"data": []},
             "get_daily_steps": [],
             "get_daily_stress": [],
             "get_daily_body_battery": [],
@@ -71,6 +76,10 @@ class FakeClient:
     def __getattr__(self, name: str):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name not in _REAL_CLIENT_METHODS:
+            raise AttributeError(
+                f"FakeClient has no method {name!r} (not on GarminPersonalApiClient)"
+            )
 
         def _method(*args: Any, **kwargs: Any) -> Any:
             self.calls.append((name, args, kwargs))

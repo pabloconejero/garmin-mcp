@@ -83,11 +83,12 @@ def get_activity(activity_id: int, sections: str = "summary") -> dict[str, Any]:
     """Get one activity's details by id.
 
     Activity detail payloads can be very large, so by default only the summary
-    section is returned (name, type, timestamps, distance in meters, duration
-    in seconds, calories, average/max HR, elevation, laps, weather...).
-    ``sections`` selects extra payload: "summary" (default),
-    "summary+splits", "summary+metadata", "summary+splits+metadata", or
-    "full" (everything).
+    section is returned (identity fields plus the nested ``summaryDTO`` with
+    distance in meters, duration in seconds, calories, average/max HR,
+    elevation, training effect...). ``sections`` selects extra payload:
+    "summary" (default), "summary+splits" (adds ``splitSummaries``),
+    "summary+metadata" (adds ``metadataDTO``/``diveInfo``),
+    "summary+splits+metadata", or "full" (everything).
     """
     try:
         client = deps.get_client()

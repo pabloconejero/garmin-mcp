@@ -22,6 +22,29 @@ ALL_METRICS = list(WELLNESS_CAPS)
 # HRV daily-range chunking (no documented cap; stay conservative).
 HRV_RANGE_CHUNK_DAYS = 90
 
+# Intraday series excluded from get_daily_snapshot unless include_series=True.
+# Each descriptor list travels with its series (useless without the rows).
+_INTRADAY_SERIES_KEYS: dict[str, tuple[str, ...]] = {
+    "heartRate": ("heartRateValues", "heartRateValueDescriptors"),
+    "spo2": (
+        "monitoringEnvironmentValues",
+        "monitoringEnvironmentValuesDescriptorList",
+        "spO2HourlyAverages",
+        "spO2HourlyAveragesDescriptorList",
+    ),
+    "bodyBattery": ("bodyBatteryValuesArray", "bodyBatteryValueDescriptorDTOList"),
+}
+
+
+def _drop_intraday_series(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Remove intraday series keys from the fetched snapshot metrics (in place)."""
+    for name, keys in _INTRADAY_SERIES_KEYS.items():
+        value = metrics.get(name)
+        if isinstance(value, dict):
+            for key in keys:
+                value.pop(key, None)
+    return metrics
+
 
 def _first_item(data: Any) -> Any:
     """For single-day array endpoints, unwrap the first element."""
@@ -30,23 +53,33 @@ def _first_item(data: Any) -> Any:
     return data
 
 
-def _safe(client: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, str | None]:
-    """Run a client call; return (value, None) or (None, error message)."""
+def _safe(fn: Callable[[], Any]) -> tuple[Any, str | None]:
+    """Run a zero-arg fetcher; return (value, None) or (None, error message).
+
+    Fetchers must wrap their own HTTP call in deps.call exactly once; _safe
+    only isolates per-metric failures and never calls deps.call itself.
+    """
     try:
-        return deps.call(fn, *args, **kwargs), None
+        return fn(), None
     except Exception as exc:  # noqa: BLE001
         return None, str(to_tool_error(exc).get("error", exc))
 
 
-def get_daily_snapshot(date: str | None = None) -> dict[str, Any]:
+def get_daily_snapshot(date: str | None = None, include_series: bool = False) -> dict[str, Any]:
     """Fetch ALL daily wellness metrics for one date as a single JSON object.
 
     This is the main tool for AI analysis: merges daily summary, sleep, steps,
     stress, Body Battery, heart rate, HRV, SpO2 and hydration into one payload.
     Defaults to today. Dates accept YYYY-MM-DD or relative shortcuts (today,
     yesterday, last_7d...). Individual metric failures are reported inline in
-    ``errors`` instead of failing the whole call; ``null`` means Garmin has no
-    data for that metric on that day.
+    ``errors`` instead of failing the whole call; metrics Garmin has no data
+    for are omitted.
+
+    By default intraday series are excluded to keep the payload small
+    (heartRate.heartRateValues, spo2.monitoringEnvironmentValues,
+    spo2.spO2HourlyAverages, bodyBattery.bodyBatteryValuesArray and their
+    descriptor lists); summary values (max/min/resting/averages) are always
+    kept. Pass ``include_series=true`` to get the raw intraday samples too.
     """
     try:
         client = deps.get_client()
@@ -55,7 +88,7 @@ def get_daily_snapshot(date: str | None = None) -> dict[str, Any]:
 
         fetchers: dict[str, Callable[[], Any]] = {
             "dailySummary": lambda: _first_item(
-                (deps.call(client.get_daily_summaries, d, d) or {}).get("dtoList")
+                (deps.call(client.get_daily_summaries, d, d) or {}).get("data")
             ),
             "sleep": lambda: deps.call(client.get_daily_sleep, d),
             "steps": lambda: _first_item(deps.call(client.get_daily_steps, d, d)),
@@ -70,11 +103,13 @@ def get_daily_snapshot(date: str | None = None) -> dict[str, Any]:
         metrics: dict[str, Any] = {}
         errors: dict[str, str] = {}
         for name, fetch in fetchers.items():
-            value, error = _safe(client, fetch)  # fetch is zero-arg; _safe handles exceptions
+            value, error = _safe(fetch)  # fetch is zero-arg; _safe handles exceptions
             if error is not None:
                 errors[name] = error
             else:
                 metrics[name] = value
+        if not include_series:
+            _drop_intraday_series(metrics)
         result: dict[str, Any] = {"date": iso, "metrics": metrics}
         if errors:
             result["errors"] = errors
@@ -106,6 +141,8 @@ def get_wellness_range(
             }
 
         def _fetch(metric: str, chunk_start, chunk_end) -> Any:
+            # Each HTTP request goes through deps.call exactly once here;
+            # callers must not wrap _fetch in another deps.call.
             if metric == "steps":
                 return deps.call(client.get_daily_steps, chunk_start, chunk_end)
             if metric == "stress":
@@ -125,13 +162,13 @@ def get_wellness_range(
             chunks = chunk_ranges(s, e, WELLNESS_CAPS[metric])
             try:
                 if metric == "dailySummary":
-                    parts = [deps.call(_fetch, metric, cs, ce) for cs, ce in chunks]
+                    parts = [_fetch(metric, cs, ce) for cs, ce in chunks]
                     parts = [p for p in parts if isinstance(p, dict)]
                     result["metrics"][metric] = merge_daily_summaries(parts, s, e)
                 else:
                     merged: list[Any] = []
                     for cs, ce in chunks:
-                        part = deps.call(_fetch, metric, cs, ce)
+                        part = _fetch(metric, cs, ce)
                         if isinstance(part, list):
                             merged.extend(part)
                     result["metrics"][metric] = merged

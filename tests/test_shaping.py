@@ -7,12 +7,49 @@ from garmin_personal_api import HttpError
 
 from garmin_mcp.shaping import (
     merge_daily_summaries,
-    merge_dto_lists,
     merge_weight_ranges,
     normalize_response,
+    strip_none,
     to_tool_error,
     trim_activity_detail,
 )
+
+
+class TestStripNone:
+    def test_removes_none_keys_recursively(self):
+        payload = {
+            "a": None,
+            "b": {"c": None, "d": 1},
+            "e": [{"f": None, "g": 2}, None],
+        }
+        assert strip_none(payload) == {"b": {"d": 1}, "e": [{"g": 2}, None]}
+
+    def test_keeps_falsy_non_none_values(self):
+        payload = {
+            "zero": 0,
+            "false": False,
+            "empty_str": "",
+            "empty_list": [],
+            "empty_dict": {},
+            "null": None,
+        }
+        assert strip_none(payload) == {
+            "zero": 0,
+            "false": False,
+            "empty_str": "",
+            "empty_list": [],
+            "empty_dict": {},
+        }
+
+    def test_non_containers_pass_through(self):
+        assert strip_none(42) == 42
+        assert strip_none("x") == "x"
+        assert strip_none(None) is None
+
+    def test_does_not_mutate_input(self):
+        payload = {"a": {"b": None}}
+        strip_none(payload)
+        assert payload == {"a": {"b": None}}
 
 
 class TestNormalizeResponse:
@@ -33,54 +70,54 @@ class TestNormalizeResponse:
         assert normalize_response(payload) is payload
 
 
-class TestMergeDtoLists:
-    def test_merges_by_date_key(self):
-        chunks = [
-            {"dtoList": [{"calendarDate": "2026-01-01", "v": 1}, {"calendarDate": "2026-01-02", "v": 2}]},
-            {"dtoList": [{"calendarDate": "2026-01-02", "v": 3, "extra": True}]},
-        ]
-        merged = merge_dto_lists(chunks)
-        assert merged["items"] == 2
-        assert merged["dataItems"][0] == {"calendarDate": "2026-01-01", "v": 1}
-        assert merged["dataItems"][1] == {"calendarDate": "2026-01-02", "v": 3, "extra": True}
-
-    def test_skips_non_dict_chunks(self):
-        assert merge_dto_lists([None, {"dtoList": []}])["items"] == 0
-
-
 class TestMergeWeightRanges:
-    def test_unions_date_weight_map(self):
+    def test_merges_daily_weight_summaries(self):
         chunks = [
             {
-                "dateWeightMap": {"2026-01-01": {"weight": 80.0}, "2026-01-02": {"weight": 79.5}},
-                "latestWeight": 79.5,
-                "latestDate": "2026-01-02",
-                "unit": {"format": "METRIC"},
+                "dailyWeightSummaries": [
+                    {"summaryDate": "2026-01-01", "numOfWeightEntries": 2, "latestWeight": 80.0},
+                    {"summaryDate": "2026-01-02", "numOfWeightEntries": 1, "latestWeight": 79.5},
+                ],
+                "totalAverage": {"weight": 79.8},
             },
             {
-                "dateWeightMap": {"2026-01-02": {"weight": 79.4}, "2026-01-03": {"weight": 79.0}},
-                "latestWeight": 79.0,
-                "latestDate": "2026-01-03",
+                "dailyWeightSummaries": [
+                    {"summaryDate": "2026-01-02", "numOfWeightEntries": 1, "latestWeight": 79.4},
+                    {"summaryDate": "2026-01-03", "numOfWeightEntries": 1, "latestWeight": 79.0},
+                ],
             },
         ]
         merged = merge_weight_ranges(chunks)
-        assert sorted(merged["dateWeightMap"]) == ["2026-01-01", "2026-01-02", "2026-01-03"]
-        assert merged["dateWeightMap"]["2026-01-02"]["weight"] == 79.4  # later chunk wins
-        assert merged["measurements"] == 3
+        dates = [e["summaryDate"] for e in merged["dailyWeightSummaries"]]
+        assert dates == ["2026-01-01", "2026-01-02", "2026-01-03"]
+        # later chunk wins for the same summaryDate
+        assert merged["dailyWeightSummaries"][1]["latestWeight"] == 79.4
+        assert merged["measurements"] == 4  # sum of numOfWeightEntries
         assert merged["latestWeight"] == 79.0
+        assert merged["latestSummaryDate"] == "2026-01-03"
+        assert merged["totalAverage"] == {"weight": 79.8}
+
+    def test_empty_chunks(self):
+        merged = merge_weight_ranges([None, {}])
+        assert merged["dailyWeightSummaries"] == []
+        assert merged["measurements"] == 0
+        assert "latestWeight" not in merged
 
 
 class TestMergeDailySummaries:
-    def test_keeps_scalars_and_concatenates_list(self):
+    def test_concatenates_data_lists(self):
         chunks = [
-            {"totalSteps": 10000, "dtoList": [{"calendarDate": "2026-01-01"}]},
-            {"totalSteps": 999, "dtoList": [{"calendarDate": "2026-01-02"}]},
+            {"data": [{"calendarDate": "2026-01-01", "uuid": "a"}]},
+            {"data": [{"calendarDate": "2026-01-02", "uuid": "b"}]},
         ]
         merged = merge_daily_summaries(chunks, date(2026, 1, 1), date(2026, 1, 2))
-        assert merged["totalSteps"] == 10000  # first chunk's scalars kept
-        assert [d["calendarDate"] for d in merged["dtoList"]] == ["2026-01-01", "2026-01-02"]
+        assert [d["calendarDate"] for d in merged["data"]] == ["2026-01-01", "2026-01-02"]
         assert merged["range"] == {"startDate": "2026-01-01", "endDate": "2026-01-02"}
         assert merged["items"] == 2
+
+    def test_skips_non_dict_chunks(self):
+        merged = merge_daily_summaries([None, {"data": []}], date(2026, 1, 1), date(2026, 1, 1))
+        assert merged["items"] == 0
 
 
 class TestTrimActivityDetail:
@@ -88,26 +125,36 @@ class TestTrimActivityDetail:
         detail = {
             "activityId": 1,
             "activityName": "Run",
-            "distance": 5000,
-            "splits": [{"big": True}],
+            "summaryDTO": {"distance": 5000, "duration": 1800.0},
+            "splitSummaries": [{"big": True}],
             "metadataDTO": {"x": 1},
         }
         trimmed = trim_activity_detail(detail, ["summary"])
         assert trimmed["activityName"] == "Run"
-        assert "splits" not in trimmed
+        assert trimmed["summaryDTO"] == {"distance": 5000, "duration": 1800.0}
+        assert "splitSummaries" not in trimmed
         assert "metadataDTO" not in trimmed
         assert trimmed["_sections"] == ["summary"]
 
     def test_with_splits(self):
-        detail = {"activityId": 2, "splits": [1, 2], "metadataDTO": {"x": 1}}
+        detail = {"activityId": 2, "splitSummaries": [1, 2], "metadataDTO": {"x": 1}}
         trimmed = trim_activity_detail(detail, ["summary", "splits"])
-        assert trimmed["splits"] == [1, 2]
+        assert trimmed["splitSummaries"] == [1, 2]
         assert "metadataDTO" not in trimmed
 
     def test_full_keeps_everything_listed(self):
-        detail = {"activityId": 3, "splits": [], "metadataDTO": {}, "activityName": "x"}
+        detail = {
+            "activityId": 3,
+            "splitSummaries": [],
+            "metadataDTO": {},
+            "activityName": "x",
+            "diveInfo": {},
+        }
         trimmed = trim_activity_detail(detail, ["summary", "splits", "metadata"])
-        assert "splits" in trimmed and "metadataDTO" in trimmed and "activityName" in trimmed
+        assert "splitSummaries" in trimmed
+        assert "metadataDTO" in trimmed
+        assert "diveInfo" in trimmed
+        assert "activityName" in trimmed
 
 
 class TestToToolError:

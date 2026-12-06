@@ -12,6 +12,10 @@ from ..shaping import merge_weight_ranges, normalize_response, to_tool_error
 WEIGHT_RANGE_CAP_DAYS = 364
 VO2MAX_RANGE_CAP_DAYS = 364
 
+# Fields kept in each dailyWeightSummaries entry by default; allWeightMetrics
+# (the full per-measurement detail) is only included with include_all=True.
+_WEIGHT_SUMMARY_KEYS = ("summaryDate", "numOfWeightEntries", "minWeight", "maxWeight", "latestWeight")
+
 
 def get_weight(
     start_date: str | None = None,
@@ -20,30 +24,19 @@ def get_weight(
 ) -> dict[str, Any]:
     """Weight/body-composition measurements for a date range (auto-chunked at 364 days).
 
-    Defaults to the last 90 days. By default returns the range endpoint shape
-    (dateWeightMap plus latest weight). Set ``include_all=true`` to use the
-    flat measurements endpoint (list of DateWeightDTO with weight, BMI, body
-    fat, muscle mass, etc.). Weight unit follows the user's Garmin settings.
+    Defaults to the last 90 days. Returns merged daily weight summaries (one
+    entry per day with summaryDate, numOfWeightEntries, min/max/latest weight,
+    plus the overall latest measurement). Set ``include_all=true`` to also keep
+    ``allWeightMetrics`` (the full per-measurement detail: BMI, body fat, muscle
+    mass, ...) in each daily entry.
+
+    Weights are in **grams** as returned by the API (86000 = 86 kg), regardless
+    of the unit configured in the Garmin profile.
     """
     try:
         client = deps.get_client()
         s, e = resolve_auto_window(start_date, end_date, default_days=90)
         chunks = chunk_ranges(s, e, WEIGHT_RANGE_CAP_DAYS)
-
-        if include_all:
-            entries: list[Any] = []
-            for chunk_start, chunk_end in chunks:
-                part = deps.call(
-                    client.get,
-                    f"/weight-service/weight/all/{chunk_start.isoformat()}/{chunk_end.isoformat()}",
-                )
-                if isinstance(part, list):
-                    entries.extend(part)
-            return {
-                "range": {"startDate": s.isoformat(), "endDate": e.isoformat()},
-                "count": len(entries),
-                "measurements": entries,
-            }
 
         parts: list[Any] = []
         for chunk_start, chunk_end in chunks:
@@ -51,6 +44,12 @@ def get_weight(
             if isinstance(part, dict):
                 parts.append(part)
         merged = merge_weight_ranges(parts)
+        if not include_all:
+            merged["dailyWeightSummaries"] = [
+                {k: entry[k] for k in _WEIGHT_SUMMARY_KEYS if k in entry}
+                for entry in merged["dailyWeightSummaries"]
+                if isinstance(entry, dict)
+            ]
         merged["range"] = {"startDate": s.isoformat(), "endDate": e.isoformat()}
         return merged
     except Exception as exc:  # noqa: BLE001
