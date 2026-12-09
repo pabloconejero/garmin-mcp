@@ -24,13 +24,13 @@ Python SDK (`mcp` 2.x). Python 3.12+.
 
 ## 2. Provide the key
 
-The server resolves the key in this order (first match wins):
+The server resolves the key in this order:
 
-| Source | How |
-| --- | --- |
-| `GARMIN_PERSONAL_API_KEY` | Environment variable holding the key. |
-| `GARMIN_PERSONAL_API_KEY_FILE` | Path to a file containing the key. |
-| Default key file | `~/.config/garmin/connect-personal-api-key` (created by the Garmin CLI tools). |
+| Priority | Source | How |
+| --- | --- | --- |
+| 1 | `GARMIN_PERSONAL_API_KEY_FILE` | Path to a file containing the key. If set, it is used **exclusively** (the file must exist; no other sources are tried). |
+| 2 | `GARMIN_PERSONAL_API_KEY` | Environment variable holding the key. |
+| 3 | Default key file | `~/.config/garmin/connect-personal-api-key` (created by the Garmin CLI tools). |
 
 Recommended (avoids putting secrets on a command line):
 
@@ -106,41 +106,45 @@ Garmin has no data for a request they return `{"note": ...}`. Responses are
 compacted: keys with `null` values are stripped, so an absent key means "no
 data". Both error and no-data results are normal outcomes, not crashes.
 
+Dates everywhere accept `YYYY-MM-DD` or relative shortcuts (`today`,
+`yesterday`, `day_before_yesterday`, `last_7d`, `last_30d`, `last_Nd`,
+`last_Nw`, `last_<weekday>`); see §7.
+
 ### Activities
 
 | Tool | Description |
 | --- | --- |
-| `search_activities` | Search/filter activities by date range, type, sub-type. Auto-paginates; capped by `max_activities`. |
-| `get_activity` | Full detail for one activity. Trimmed by default; use `sections` (`summary` \| `+splits` \| `+metadata` \| `full`). |
+| `search_activities` | Search/filter activities by date range (default: last 90 days), type, sub-type. One page by default (`limit`, max 100); set `auto_paginate=true` to fetch more, capped by `max_activities` (default 500). |
+| `get_activity` | Full detail for one activity. Trimmed by default; `sections` selects payload: `summary` (default) \| `summary+splits` \| `summary+metadata` \| `summary+splits+metadata` \| `full`. |
 | `get_activity_workouts` | Workout steps/set structure for an activity. |
-| `list_activity_types` | Activity types/sub-types available to your account. |
+| `list_activity_types` | Activity types/sub-types available to your account (use to discover valid filter keys). |
 | `download_activity_file` | Download the original ZIP/FIT file to a local folder; returns the saved path + contents listing. |
 
 ### Sleep & wellness
 
 | Tool | Description |
 | --- | --- |
-| `get_sleep` | Sleep for a single day or a range (auto-chunked at 31 days). |
-| `get_daily_snapshot` | **Start here.** All daily metrics for one date in one payload (summary, sleep, steps, stress, Body Battery, HR, HRV, SpO2, hydration). Intraday series (HR samples, SpO2 raw readings, Body Battery array) are excluded by default to keep the payload small; `include_series=true` adds them. Summary values are always kept. |
-| `get_wellness_range` | Daily metrics over a range: `steps`, `stress`, `hydration`, `bodyBattery`, `dailySummary`. Auto-chunked per endpoint cap. |
-| `get_heart_rate` | Intraday heart-rate samples + summary for one day. |
-| `get_hrv` | HRV for a single day (chart DTO) or daily summaries over a range (chunked at 90 days). |
+| `get_sleep` | Sleep for a single day (full DTO) or a range of daily summaries (default: last 7 days, auto-chunked at 31 days). |
+| `get_daily_snapshot` | **Start here.** All daily metrics for one date (default: today) in one payload: summary, sleep, steps, stress, Body Battery, HR, HRV, SpO2, hydration. Individual metric failures are reported inline under `errors` instead of failing the call. Intraday series (HR samples, SpO2 raw readings, Body Battery array) are excluded by default to keep the payload small; `include_series=true` adds them. Summary values are always kept. |
+| `get_wellness_range` | Daily metrics over a range (default: last 30 days): `steps` (28-day cap), `stress` (28-day cap), `hydration` (31-day cap), `bodyBattery` (31-day cap), `dailySummary` (366-day cap). Auto-chunked per endpoint cap; per-metric failures reported inline. |
+| `get_heart_rate` | Intraday heart-rate samples + summary for one day (default: today). |
+| `get_hrv` | HRV for a single day (chart DTO) or daily summaries over a range (default: last 30 days, chunked at 90 days). |
 
 ### Body & fitness
 
 | Tool | Description |
 | --- | --- |
-| `get_weight` | Weight over a range (chunked at 364 days), in grams. `include_all=true` keeps `allWeightMetrics` (BMI, body fat, muscle mass, ...) in each daily entry. |
-| `get_weight_goals` | Effective weight goals for a range. |
-| `get_fitness_metrics` | VO2max (daily, optional `sport` filter) + fitness age. |
+| `get_weight` | Weight over a range (default: last 90 days, chunked at 364 days), in grams. `include_all=true` keeps `allWeightMetrics` (BMI, body fat, muscle mass, ...) in each daily entry. |
+| `get_weight_goals` | Effective weight goals for a range (default: last 90 days). |
+| `get_fitness_metrics` | VO2max (daily, chunked at 364 days, default: last 90 days, optional comma-separated `sport` keys) + fitness age. Partial failures reported inline. |
 
 ### Nutrition, profile & women's health
 
 | Tool | Description |
 | --- | --- |
-| `get_nutrition` | Food logs for a day; Garmin includes goals/media by default — `include_goals` / `include_media` set to `false` strips them. |
+| `get_nutrition` | Food logs for a day (default: today). Goals and food media are **stripped by default** to keep payloads small; set `include_goals=true` / `include_media=true` to include them. |
 | `get_profile` | Profile settings + configured heart-rate zones. |
-| `get_menstrual_cycle` | Menstrual cycle summary/day view. **Opt-in** — see below. |
+| `get_menstrual_cycle` | Menstrual cycle summary/day view for a date. **Opt-in** — see below. `include_day_view=true` adds per-day details. |
 
 ### Enabling women's health tools
 
@@ -159,18 +163,21 @@ The tool only appears in `list_tools` when this is set.
 | Env var | Default | Purpose |
 | --- | --- | --- |
 | `GARMIN_PERSONAL_API_KEY` | — | Personal API key. |
-| `GARMIN_PERSONAL_API_KEY_FILE` | — | Path to a file holding the key. |
+| `GARMIN_PERSONAL_API_KEY_FILE` | — | Path to a file holding the key (used exclusively when set). |
 | `GARMIN_MCP_DOWNLOAD_DIR` | `./garmin_downloads` | Default folder for `download_activity_file`. |
 | `GARMIN_MCP_ENABLE_WOMENS_HEALTH` | `false` | Opt in to women's-health tools. |
 | `GARMIN_MCP_MIN_REQUEST_INTERVAL` | `0.2` | Seconds between consecutive Garmin requests. |
 | `GARMIN_MCP_MAX_RETRIES` | `2` | Retries on 429/5xx/network errors. |
 | `GARMIN_MCP_RETRY_BACKOFF` | `1.0` | Base backoff seconds (multiplied per attempt). |
 
+> The `GARMIN_MCP_*` knobs are read once at server startup; change them by
+> restarting the server.
+
 ## 7. Conventions
 
 - **Dates** accept `YYYY-MM-DD` or relative shortcuts: `today`, `yesterday`,
-  `last_7d`, `last_30d`, `last_Nd`, `last_Nw`, `last_<weekday>`. Future dates
-  clamp to today.
+  `day_before_yesterday`, `last_7d`, `last_30d`, `last_Nd`, `last_Nw`,
+  `last_<weekday>` (most recent occurrence). Future dates clamp to today.
 - **Timestamps** from Garmin are user-local time **without** offset info.
 - **Units**: distances in meters, durations in seconds, weights in **grams** as
   returned by the API (86000 = 86 kg), regardless of the unit configured in
@@ -178,7 +185,7 @@ The tool only appears in `list_tools` when this is set.
 - **Range caps** (28/31/364/366 days depending on endpoint) are enforced by
   transparent auto-chunking and merging — you can ask for a year of steps.
 - **Rate limiting**: requests are throttled and retried politely to respect
-  Garmin's limits.
+  Garmin's limits. A `401` triggers at most one bearer-token refresh per call.
 
 ## 8. Development
 
